@@ -48,6 +48,7 @@
 #include <linux/netlink.h>
 #include <linux/sock_diag.h>
 #include <linux/unix_diag.h>
+#include <linux/netlink_diag.h>
 
 static unsigned char B[8192];
 static size_t L;
@@ -208,6 +209,25 @@ static size_t unix_rec(uint8_t type, uint8_t state, uint32_t inode,
 	if (name) attr(UNIX_DIAG_NAME, name, namelen);
 	attr(UNIX_DIAG_PEER, &peer, sizeof peer);
 	attr(UNIX_DIAG_UID, &uid, sizeof uid);
+	return off;
+}
+
+static size_t nl_rec(uint8_t proto, uint8_t state, uint32_t portid,
+                     uint32_t dst_portid, uint32_t dst_group, uint32_t inode)
+{
+	struct netlink_diag_msg m;
+	size_t off = rec_start(SOCK_DIAG_BY_FAMILY, NLM_F_MULTI);
+
+	memset(&m, 0, sizeof m);
+	m.ndiag_family = AF_NETLINK;
+	m.ndiag_type = SOCK_RAW;
+	m.ndiag_protocol = proto;
+	m.ndiag_state = state;
+	m.ndiag_portid = portid;
+	m.ndiag_dst_portid = dst_portid;
+	m.ndiag_dst_group = dst_group;
+	m.ndiag_ino = inode;
+	raw(&m, sizeof m);
 	return off;
 }
 
@@ -422,6 +442,34 @@ static int build(const char *c)
 		 * way the u_? placeholder can ever be reached. */
 		off = unix_rec(42, TCP_LISTEN, 4255, 0, 1001,
 		    "/run/odd.sock", sizeof "/run/odd.sock");
+		rec_end(off);
+		done();
+		return 0;
+	}
+	/* Values the live machine does not produce: a connected socket with a
+	 * nonzero group (connecting to a group needs privilege), a negative
+	 * autobind portid, and -1, which ss prints as "*". */
+	if (!strcmp(c, "netlink")) {
+		off = nl_rec(0, 0, 8649, 0, 0, 4300);
+		rec_end(off);
+		off = nl_rec(16, 1, (uint32_t)-4242, 77, 3, 4301);
+		rec_end(off);
+		off = nl_rec(15, 0, (uint32_t)-1, 0, 0, 4302);
+		rec_end(off);
+		done();
+		return 0;
+	}
+	if (!strcmp(c, "netlink-short")) {
+		/* A socket record with twelve bytes where netlink_diag_msg
+		 * needs twenty-eight. */
+		off = rec_start(SOCK_DIAG_BY_FAMILY, NLM_F_MULTI);
+		fill(0, 12);
+		rec_end(off);
+		return 0;
+	}
+	if (!strcmp(c, "netlink-family")) {
+		off = nl_rec(0, 0, 1, 0, 0, 4303);
+		B[off + NLMSG_HDRLEN] = AF_INET;
 		rec_end(off);
 		done();
 		return 0;

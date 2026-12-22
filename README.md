@@ -6,6 +6,7 @@ List the kernel's sockets by asking the kernel, over `NETLINK_SOCK_DIAG`.
 sockv -t          TCP
 sockv -u          UDP
 sockv -x          UNIX domain
+sockv -N          netlink, only when asked for
 sockv -l          listening only
 sockv -a          every state (the default)
 sockv             all three families
@@ -309,6 +310,29 @@ endpoint, inode and uid, field for field:
 | `sockv -x` | `ss -xanHe` |
 | `sockv -xl` | `ss -xlnHe` |
 | `sockv -tux` | `ss -tuxanHe` |
+| `sockv -N` | `ss -A netlink,unix -anH`, nl rows only |
+
+The netlink differential compares four fields, not six: `ss -e` prints no
+inode for a netlink socket and netlink_diag reports no uid, so sockv prints
+`-` in that column. It also compares distinct sockets rather than rows. The
+kernel reports some netlink sockets twice in one dump, same inode both times,
+and not the same ones to every reader: 56 to sockv and 54 to ss when read
+together, unchanged by sockv's receive buffer size at 16K, 32K or 256K. sockv
+prints each inode once and the suite asserts that it does. Why the kernel
+repeats them was not found; this records that, rather than a guess.
+
+ss prints every netlink socket as `UNCONN`, including a connected one, whose
+peer reads `GROUP:PORTID`. sockv does the same, measured on a NETLINK_ROUTE
+socket connected to the kernel (`0:1182599 0:0`). Nothing unprivileged can
+connect to a group, so the fixture `netlink` pins `3:77`, along with a
+negative autobind portid and portid -1, which ss prints as `*`.
+
+Netlink adds one check no other family can have: sockv asks through a
+NETLINK_SOCK_DIAG socket, so that socket must be in its own listing.
+`--records` with `-N` prints it as `self: 4:PORTID`, and the suite requires
+exactly one row there. Six mutants were each watched red: no dedup, portid
+printed unsigned, the peer always `*`, a protocol dropped, the payload
+bound removed, and sockv's own socket hidden.
 
 Compared **in both directions**. A comparison that only checks that every
 socket sockv reports was also reported by `ss` passes trivially for a program
