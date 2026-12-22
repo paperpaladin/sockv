@@ -1432,10 +1432,14 @@ else
 
 		bcf '--port'         "--port $PORT"       "sport = :$PORT" \
 		    "\$4 ~ /:$PORT\$/"
+		# A v4 cond also matches a v4-mapped address on an inet6
+		# socket (see bc_hostcond), so the userspace side must take
+		# [::ffff:a.b.c.d] rows too. Invisible until something on the
+		# machine holds a dual-stack listener on loopback.
 		bcf '--addr v4'      '--addr 127.0.0.1'   'src 127.0.0.1' \
-		    '$4 ~ /^127\.0\.0\.1[%:]/'
+		    '$4 ~ /^(127\.0\.0\.1|\[::ffff:127\.0\.0\.1\])[%:]/'
 		bcf '--addr v4 /8'   '--addr 127.0.0.0/8' 'src 127.0.0.0/8' \
-		    '$4 ~ /^127\./'
+		    '$4 ~ /^(127\.|\[::ffff:127\.)/'
 		# ss cannot parse a bare ::1 as a source address: it splits
 		# host from port on a colon and gives up. [::1] and ::1/128
 		# are the two forms it accepts, and sockv takes either.
@@ -1452,7 +1456,7 @@ else
 		# either. ss agrees with the kernel here, so this pins a
 		# surprise rather than describing one.
 		bcf '--addr 0.0.0.0/0' '--addr 0.0.0.0/0' 'src 0.0.0.0/0' \
-		    '$1 == "inet"'
+		    '$1 == "inet" || $4 ~ /^\[::ffff:[0-9.]+\][%:]/'
 		bcf '--addr ::/0'      '--addr ::/0'      'src ::/0' \
 		    '$1 == "inet6"'
 
