@@ -410,12 +410,19 @@ working tree before the commit existed.
       turned out to depend on whether the fixture puts a `NLMSG_DONE` record
       after the attribute or ends the reply there, so `t/probe` builds both.
       139 assertions became 187, and 35 mutants became 53.
-- [ ] `netlink_diag`, so `sockv -N` lists netlink sockets.
+- [x] `netlink_diag`, so `sockv -N` lists netlink sockets.
       why: the one remaining family that needs no new concepts: a third
       request struct alongside the two already here, and the one `ss -f
       netlink` shows that nothing else can. It is also the family whose
       sockets this program is itself using, which makes a self-check possible:
       sockv's own netlink socket must appear in its own output.
+      done: `-N`, opt-in, refused with filters or -o/-m/-i. Differential
+      against ss on distinct sockets (77 here), the self row via
+      `--records`, three fixtures and two refusals through `--parse
+      netlink`. Found on the way: the kernel repeats some netlink sockets
+      within one dump, and not identically for ss and sockv (54 and 56),
+      so sockv prints each inode once and the suite checks it. The cause is
+      not known; receive buffer size was ruled out. Six mutants watched red.
 - [ ] Grow the receive buffer on `MSG_TRUNC` instead of failing.
       why: the `shortcut:` note in `sockv.c` names this, and `make mutants`
       lists deleting the check as a surviving mutant because nothing on this
