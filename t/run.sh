@@ -161,6 +161,27 @@ ss5() {
 		END { if (bad) print bad > unp }' | sort
 }
 
+# Netlink rows are compared on four fields, netid state local peer: `ss -e`
+# prints no inode for them, and netlink_diag reports no uid. sockv's own dump
+# socket is dropped by the address --records names for it, because ss cannot
+# see it; ss's own socket drops out by itself, since it differs between the
+# before and after runs and so is never in the stable set. The self row is
+# asserted on its own below.
+#
+# The kernel reports some netlink sockets twice in one dump, and not the same
+# ones to every reader (56 to sockv, 54 to ss, measured together). sockv
+# prints each inode once (see show_netlink); ss prints what it was sent. So
+# this compares DISTINCT sockets, and the check after the self row asserts
+# that sockv really does print no inode twice.
+mynl() {
+	"$S" "$@" --records > "$TD/nlrows" 2> "$TD/nlself"
+	_self=$(sed -n 's/^self: //p' "$TD/nlself")
+	awk -v s="$_self" '$4 != s {print $2, $3, $4, $5}' "$TD/nlrows" | sort -u
+}
+ssnl() {
+	ss "$@" 2>/dev/null | awk '$1 == "nl" {print $1, $2, $5, $6}' | sort -u
+}
+
 # ===========================================================================
 # the same thing one column at a time, for the columns -o, -m and -i add
 # ===========================================================================
@@ -362,7 +383,7 @@ if [ "$HAVE_SS" = no ]; then
 	         'tcp+udp+unix together' 'queue lengths, inet' \
 	         'timer, inet vs ss -o' 'skmem, inet vs ss -m' \
 	         'cong, inet vs ss -i' 'queue lengths, unix' \
-	         'skmem, unix vs ss -m'; do
+	         'skmem, unix vs ss -m' 'netlink, all'; do
 		skipt "$n" "no ss(8)"
 		skipt "$n: teeth" "no ss(8)"
 	done
@@ -377,6 +398,9 @@ else
 	difftest 'tcp+udp, listening'     1 '-tul' '-tulnHe'  6
 	difftest 'unix, all states'       4 '-x'   '-xanHe'   5
 	difftest 'unix, listening'        1 '-xl'  '-xlnHe'   5
+	# ss needs two families to print its Netid column, hence unix too;
+	# ssnl keeps only the nl rows.
+	difftest 'netlink, all'           4 '-N'   '-A netlink,unix -anH' nl
 	# All three families from one invocation of each program: proves the
 	# three dumps compose on one netlink socket and that nothing is lost
 	# when they run back to back.
@@ -694,6 +718,12 @@ else
 	    'unix u_? LISTEN /run/odd.sock:4255 *:0 4255 1001'
 	pok 'udp netid comes from the request' udp v4 \
 	    'inet udp ESTAB 127.0.0.1:8080 10.0.0.1:443 4242 1001'
+	# netlink: plain, connected with a group and a negative portid, and
+	# portid -1, which ss prints as "*". The uid column is "-".
+	pok 'netlink rows: plain, connected, portid -1' netlink netlink \
+	    'netlink nl UNCONN 0:8649 * 4300 -' \
+	    'netlink nl UNCONN 16:-4242 3:77 4301 -' \
+	    'netlink nl UNCONN 15:* * 4302 -'
 	pok 'unix filesystem path' unix unix-path \
 	    'unix u_str LISTEN /run/probe.sock:4248 *:0 4248 1001'
 	pok 'unix abstract name as @name' unix unix-abstract \
@@ -760,6 +790,10 @@ else
 	    'inet tcp ESTAB 127.0.0.1:8080 10.0.0.1:443 4263 1001'
 
 	# --- malformed: refused, by name --------------------------------
+	pbad 'netlink record shorter than netlink_diag_msg' netlink \
+	    netlink-short 2 'netlink_diag_msg needs'
+	pbad 'netlink record of another family' netlink netlink-family 2 \
+	    'is not AF_NETLINK'
 	pbad 'buffer shorter than an nlmsghdr' tcp short-buffer 2 \
 	    '9 trailing bytes, too few for an nlmsghdr'
 	pbad 'nlmsg_len below the header size' tcp len-under 2 \
@@ -1551,6 +1585,30 @@ t '--help exits 0'            0  -- "$S" --help
 t 'listing exits 0'           0  -- "$S" -tux
 t '-omi listing exits 0'      0  -- "$S" -tux -omi
 t '-m with -x is not refused' 0  -- "$S" -x -m
+t '-N listing exits 0'        0  -- "$S" -N
+t '-N with a filter is refused'  3 -- "$S" -N --port 80
+t '-N with -m is refused'     3  -- "$S" -N -m
+t '--parse netlink is a PROTO' 1 -- "$S" --parse netlink "$TD/nope"
+
+# The one oracle netlink offers that the other families do not: the socket
+# sockv asks through is a netlink socket, so it must appear in its own
+# listing, exactly once, as NETLINK_SOCK_DIAG at the portid it is bound to.
+"$S" -N --records > "$TD/nl.out" 2> "$TD/nl.err"
+_self=$(sed -n 's/^self: //p' "$TD/nl.err")
+_n=$(awk -v s="$_self" '$4 == s' "$TD/nl.out" | wc -l | tr -d ' ')
+case $_self in
+4:*)	if [ "$_n" = 1 ]; then ok "-N lists its own socket ($_self)"
+	else bad "-N lists its own socket" "self: $_self appears $_n times"; fi ;;
+*)	bad "-N lists its own socket" "--records gave no self line" \
+	    "$(cat "$TD/nl.err")" ;;
+esac
+_rep=$(awk '$6 != 0 {print $6}' "$TD/nl.out" | sort | uniq -d | wc -l | tr -d ' ')
+_tot=$(wc -l < "$TD/nl.out" | tr -d ' ')
+if [ "$_rep" = 0 ] && [ "$_tot" -ge 4 ]; then
+	ok "-N prints each socket once ($_tot rows, no inode twice)"
+else
+	bad "-N prints each socket once" "$_rep inodes repeated in $_tot rows"
+fi
 
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skip"
 [ "$fail" -eq 0 ]
