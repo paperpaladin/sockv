@@ -4,9 +4,11 @@
  *   sockv -t      TCP        sockv -l   listening sockets only
  *   sockv -u      UDP        sockv -a   every state (the default)
  *   sockv -x      UNIX domain
+ *   sockv -N      netlink
  *
  * Over NETLINK_SOCK_DIAG, with inet_diag_req_v2 for TCP and UDP and
- * unix_diag_req for UNIX domain sockets, talking to
+ * unix_diag_req for UNIX domain sockets and netlink_diag_req for netlink
+ * sockets, talking to
  * the kernel with sendmsg(2) and recvmsg(2). Not by parsing /proc/net/tcp:
  * that path is a second rendering of the same data, it is lossy (a bound but
  * unconnected TCP socket does not appear in it at all), it is quadratic in the
@@ -33,6 +35,7 @@
 
 #include <linux/inet_diag.h>
 #include <linux/netlink.h>
+#include <linux/netlink_diag.h>
 #include <linux/sock_diag.h>
 #include <linux/unix_diag.h>
 
@@ -625,6 +628,89 @@ static int show_unix(const unsigned char *rec, size_t reclen, const char *unused
 	return 0;
 }
 
+/*
+ * A netlink socket's address is (protocol, portid), and ss prints it as
+ * PROTO:PORTID with -n, the portid as a signed int: the kernel's autobind
+ * hands out negative ones once a process's tgid is taken, and -1 is ss's "*".
+ * The peer is DST_GROUP:DST_PORTID for a connected socket and "*" otherwise.
+ *
+ * The state is UNCONN for every row, connected or not, because that is what
+ * ss prints: it renders every netlink socket in SS_CLOSE. Measured, not read:
+ * a NETLINK_ROUTE socket connected to the kernel shows as
+ * `nl UNCONN ... 0:1182599 0:0`. Reproduced rather than corrected, like the
+ * endpoint quirks above, because the differential compares bytes.
+ *
+ * netlink_diag reports no owner, so the uid column is "-" and not a 0 that
+ * would read as root.
+ *
+ * One row per socket. The kernel reports some netlink sockets twice in one
+ * dump, same inode both times: 56 of them on the machine this was written
+ * on, and ss prints its repeats as they come. The repeats are not even the
+ * same set for both readers -- ss showed 54 -- and sockv's receive buffer
+ * size (16K, 32K and 256K tried) does not move them, so a listing that kept
+ * them would agree with ss only by luck. A repeated nonzero inode is
+ * dropped here instead, and the suite compares distinct sockets.
+ */
+static uint32_t *nl_seen;
+static size_t nl_nseen, nl_cap;
+
+/* ponytail: linear scan, O(n^2) over a dump of a few hundred sockets; a
+ * hash set if a machine ever has tens of thousands of netlink sockets. */
+static int nl_repeat(uint32_t ino)
+{
+	size_t i;
+
+	if (ino == 0) return 0;
+	for (i = 0; i < nl_nseen; i++)
+		if (nl_seen[i] == ino) return 1;
+	if (nl_nseen == nl_cap) {
+		uint32_t *p;
+
+		nl_cap = nl_cap ? nl_cap * 2 : 256;
+		p = realloc(nl_seen, nl_cap * sizeof *p);
+		if (!p) return 0;   /* out of memory: list the repeat rather than lose a socket */
+		nl_seen = p;
+	}
+	nl_seen[nl_nseen++] = ino;
+	return 0;
+}
+
+static int show_netlink(const unsigned char *rec, size_t reclen,
+                        const char *unused)
+{
+	const unsigned char *base = rec + NLMSG_HDRLEN;
+	struct netlink_diag_msg m;
+	size_t payload, off;
+	char local[48], peer[48];
+
+	(void)unused;
+	payload = reclen - NLMSG_HDRLEN;
+	off = NLMSG_ALIGN(sizeof m);
+	if (payload < off)
+		return refuse("SOCK_DIAG_BY_FAMILY message carries %zu payload "
+		    "bytes, netlink_diag_msg needs %zu", payload, off);
+	memcpy(&m, base, sizeof m);
+	if (m.ndiag_family != AF_NETLINK)
+		return refuse("ndiag_family %u is not AF_NETLINK (%d)",
+		    m.ndiag_family, AF_NETLINK);
+	if (nl_repeat(m.ndiag_ino))
+		return 0;
+
+	if ((int32_t)m.ndiag_portid == -1)
+		snprintf(local, sizeof local, "%u:*", m.ndiag_protocol);
+	else
+		snprintf(local, sizeof local, "%u:%d", m.ndiag_protocol,
+		    (int32_t)m.ndiag_portid);
+	if (m.ndiag_state == NETLINK_CONNECTED)
+		snprintf(peer, sizeof peer, "%d:%d",
+		    (int32_t)m.ndiag_dst_group, (int32_t)m.ndiag_dst_portid);
+	else
+		snprintf(peer, sizeof peer, "*");
+	printf("%-5s %-5s %-10s %-28s %-28s %8u %6s\n", "netlink", "nl",
+	    "UNCONN", local, peer, m.ndiag_ino, "-");
+	return 0;
+}
+
 /* ------------------------------------------------------------- the walker */
 
 /*
@@ -1104,6 +1190,31 @@ static int dump_unix(struct dump *d, uint32_t states)
 }
 
 /*
+ * Every netlink socket of every protocol, and nothing optional: groups,
+ * rings, flags and memory are all behind ndiag_show and none of them is
+ * printed. There is no state mask either, which is why -l lists every netlink
+ * socket: ss renders them all as SS_CLOSE, and -l is LISTEN|CLOSE.
+ */
+static int dump_netlink(struct dump *d)
+{
+	struct {
+		struct nlmsghdr nlh;
+		struct netlink_diag_req r;
+	} req;
+
+	memset(&req, 0, sizeof req);
+	req.nlh.nlmsg_len = sizeof req;
+	req.nlh.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+	req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	req.nlh.nlmsg_seq = ++d->seq;
+	req.r.sdiag_family = AF_NETLINK;
+	req.r.sdiag_protocol = NDIAG_PROTO_ALL;
+	d->netid = NULL;
+	d->show = show_netlink;
+	return run_dump(d, &req, sizeof req);
+}
+
+/*
  * --parse exposes the walker to bytes no kernel would send. It is the same
  * walk() the live path uses, over the same handlers, so a bounds check that
  * the fixtures prove is the bounds check that runs against the kernel.
@@ -1123,8 +1234,11 @@ static int parse_file(const char *proto, const char *path)
 		d.netid = proto;
 	} else if (!strcmp(proto, "unix")) {
 		d.show = show_unix;
+	} else if (!strcmp(proto, "netlink")) {
+		d.show = show_netlink;
 	} else {
-		fprintf(stderr, "%s: --parse: PROTO must be tcp, udp or unix, "
+		fprintf(stderr, "%s: --parse: PROTO must be tcp, udp, unix or "
+		    "netlink, "
 		    "not '%s'\n", prog, proto);
 		return EX_USAGE;
 	}
@@ -1193,13 +1307,16 @@ static int parse_file(const char *proto, const char *path)
 static void usage(FILE *f)
 {
 	fprintf(f,
-	    "usage: %s [-tux] [-l | -a] [-omi] [--port N] [--addr A[/LEN]]\n"
+	    "usage: %s [-tuxN] [-l | -a] [-omi] [--port N] [--addr A[/LEN]]\n"
 	    "              [--dev NAME] [--records]\n"
 	    "       %s --parse PROTO FILE\n"
 	    "\n"
 	    "  -t       TCP sockets          -l   listening only\n"
 	    "  -u       UDP sockets          -a   all states (the default)\n"
 	    "  -x       UNIX domain sockets\n"
+	    "  -N       netlink sockets, only when asked for: PROTO:PORTID\n"
+	    "           and the peer GROUP:PORTID, no uid (prints -), and no\n"
+	    "           -o, -m, -i or filters\n"
 	    "\n"
 	    "With no family flag, all of -t -u -x are listed.\n"
 	    "\n"
@@ -1228,11 +1345,12 @@ static void usage(FILE *f)
 	    "                       kernel sent, which is what distinguishes a\n"
 	    "                       kernel-side filter from a userspace one,\n"
 	    "                       and how many of them carried each optional\n"
-	    "                       attribute\n"
+	    "                       attribute; with -N, also this program's\n"
+	    "                       own netlink socket as self: PROTO:PORTID\n"
 	    "\n"
 	    "  --parse PROTO FILE   walk FILE as a captured netlink reply and\n"
-	    "                       list what it holds. PROTO is tcp, udp or\n"
-	    "                       unix. Same walker as the live path, exposed\n"
+	    "                       list what it holds. PROTO is tcp, udp,\n"
+	    "                       unix or netlink. Same walker as the live path, exposed\n"
 	    "                       so it can be fed bytes no kernel would send.\n"
 	    "\n"
 	    "One row per socket, no header:\n"
@@ -1246,6 +1364,7 @@ static void usage(FILE *f)
 int main(int argc, char **argv)
 {
 	int want_t = 0, want_u = 0, want_x = 0, listening = 0, explicit_x = 0;
+	int want_n = 0;
 	int seen[3] = { 0, 0, 0 };          /* --port, --addr, --dev */
 	int i, r = 0;
 	struct dump d;
@@ -1323,6 +1442,7 @@ int main(int argc, char **argv)
 				case 't': want_t = 1; break;
 				case 'u': want_u = 1; break;
 				case 'x': want_x = explicit_x = 1; break;
+				case 'N': want_n = 1; break;
 				case 'l': listening = 1; break;
 				case 'a': listening = 0; break;
 				case 'o': want_o = 1; break;
@@ -1357,7 +1477,20 @@ int main(int argc, char **argv)
 		    "equivalent of; -x cannot be combined with them\n", prog);
 		return EX_USAGE;
 	}
-	if (!want_t && !want_u && !want_x) {
+	/*
+	 * -N alongside a filter or an extra column is refused for the same
+	 * reason -x with a filter is: netlink_diag has no bytecode, and its
+	 * rows have no queue, timer, memory or congestion columns to append,
+	 * so honouring either would mean a listing whose columns change
+	 * meaning from one row to the next.
+	 */
+	if (want_n && (bclen || want_o || want_m || want_i)) {
+		fprintf(stderr, "%s: -N cannot be combined with --port, --addr, "
+		    "--dev, -o, -m or -i: netlink_diag has no bytecode and its "
+		    "rows have none of those columns\n", prog);
+		return EX_USAGE;
+	}
+	if (!want_t && !want_u && !want_x && !want_n) {
 		want_t = want_u = 1;
 		want_x = !bclen;
 	}
@@ -1394,6 +1527,17 @@ int main(int argc, char **argv)
 		listen_only = listening;
 		r = dump_unix(&d, listening ? SF(TCP_LISTEN) | SF(TCP_CLOSE)
 		                            : STATES_ALL);
+	}
+	if (want_n && !r) r = dump_netlink(&d);
+	if (want_n && show_records) {
+		/* The socket that asked is itself a netlink socket, so it has
+		 * to be in its own listing: the suite checks this row is. */
+		struct sockaddr_nl self;
+		socklen_t sl = sizeof self;
+
+		if (getsockname(d.fd, (struct sockaddr *)&self, &sl) == 0)
+			fprintf(stderr, "self: %d:%d\n", NETLINK_SOCK_DIAG,
+			    (int32_t)self.nl_pid);
 	}
 
 	close(d.fd);
